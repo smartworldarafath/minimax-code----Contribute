@@ -98,6 +98,7 @@ import {
   combineAgentEventObservers,
   createAssetsUploadSyncRecorder,
   hasComputerUseHistory,
+  hasPtcTurnChildRead,
   isComputerUseInvocation,
   projectTurnRequestContext,
   readSessionAgentExecutionSnapshot,
@@ -956,6 +957,7 @@ function createHostNormalExtensions<TAgent extends AgentExecutionSnapshot>(
       createHostRunawayGuardExtension(options, runs),
       // Before the output budget: each page is bounded first, so the whole result rarely needs a receipt.
       webSearchContentBudgetExtension({
+        canReadViaPtc: ({ sessionId, turnId }) => hasPtcTurnChildRead(sessionId, turnId),
         writeArtifact: (input) => toolOutputArtifacts.write(input),
         // The extension swallows observer errors, so a throwing logger cannot change the result.
         onArtifactError: (error, input) =>

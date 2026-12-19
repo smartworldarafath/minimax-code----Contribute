@@ -67,7 +67,15 @@ import {
   type LocalRuntimeTurnRunnerResult,
 } from './executor.js';
 import { LocalPluginHooks } from '../assembly/local-turn-plugin-hooks.js';
-import { readPtcTurnReminder } from './ptc/catalog.js';
+import {
+  toolOutputBudgetExtension,
+  webSearchContentBudgetExtension,
+} from '@mavis/agent-extension/tool-output-budget';
+import {
+  hasPtcTurnChildRead,
+  readPtcTurnReminder,
+  registerPtcTurnChildRead,
+} from './ptc/catalog.js';
 import { AutomaticContextCompactor } from '../../compaction/automatic-context-compactor.js';
 import { CHECKPOINT_SYSTEM_PROMPT } from '../../compaction/execution/checkpoint-prompt.js';
 import { fitsReminderInFinalRequest } from '../runner/reminder/reminder-admission.js';
@@ -7495,5 +7503,235 @@ describe('LocalRuntimeTurnExecutor steered coordinator grant revocation', () => 
       expect(createAssignment).not.toHaveBeenCalled();
       expect(committedJson).toContain(expectedRefusal);
     }
+  });
+});
+
+describe('tool-output budget PTC read recovery (#723)', () => {
+  function dummyTool(name: string): RuntimeTool {
+    return defineRuntimeTool({
+      name,
+      label: name,
+      description: name,
+      schema: Type.Object({}),
+      execute: async () => ({ tool_name: name, text: 'ok', content: [{ type: 'text', text: 'ok' }] }),
+    });
+  }
+
+  function makeAssemblyCtx(sessionId: string, turnId: string) {
+    return {
+      sessionId,
+      turnId,
+      agentName: 'mavis',
+      workspaceDir: '/workspace',
+      agentConfig: {},
+      model: {},
+      history: [],
+      userInput: { text: 'test' },
+      sendsUserMessage: true,
+    };
+  }
+
+  function captureAfterToolCall(extension: AgentExtension) {
+    let handler: ((input: never, signal: never, ctx: never) => Promise<unknown>) | undefined;
+    extension.init({
+      params: {},
+      registerTool: () => undefined,
+      contributeSystemPrompt: () => undefined,
+      contributeUserPromptPrefix: () => undefined,
+      registerReminderProvider: () => undefined,
+      on(event: string, fn: (input: never, signal: never, ctx: never) => Promise<unknown>) {
+        if (event === 'after_tool_call') handler = fn;
+      },
+    } as never);
+    if (!handler) throw new Error('Expected after_tool_call handler');
+    return handler;
+  }
+
+  const oversizedText = 'x'.repeat(65_537);
+
+  it('externalizes oversized top-level tool output on a PTC turn when read is a run_code child', async () => {
+    const runCode = createPtcRunCodeTool([dummyTool('read'), dummyTool('grep')]);
+    registerPtcTurnChildRead('ptc-budget-s1', 'turn-1', [runCode, dummyTool('skill')]);
+    const writeArtifact = vi.fn(async () => ({ reference: 'artifact://1' }));
+    const handler = captureAfterToolCall(
+      toolOutputBudgetExtension({
+        maxInlineBytes: 64 * 1024,
+        writeArtifact,
+        canReadViaPtc: ({ sessionId, turnId }) => hasPtcTurnChildRead(sessionId, turnId),
+      }),
+    );
+
+    const out = (await handler(
+      {
+        toolCall: { id: 'tc-1', name: 'skill' },
+        args: { name: 'big' },
+        isError: false,
+        result: { content: [{ type: 'text', text: oversizedText }] },
+        context: { tools: [{ name: 'run_code' }, { name: 'skill' }] },
+      } as never,
+      undefined as never,
+      makeAssemblyCtx('ptc-budget-s1', 'turn-1') as never,
+    )) as { content: Array<{ text: string }>; details: { tool_output_budget: { externalized: boolean } } };
+
+    expect(writeArtifact).toHaveBeenCalledOnce();
+    expect(out.details.tool_output_budget.externalized).toBe(true);
+    expect(out.content[0]?.text).toContain('artifact://1');
+    expect(out.content[0]?.text).toContain('tools.read / tools.grep');
+  });
+
+  it('skips externalization on a PTC turn when read is not a run_code child', async () => {
+    const runCode = createPtcRunCodeTool([dummyTool('bash')]);
+    registerPtcTurnChildRead('ptc-budget-s2', 'turn-1', [runCode, dummyTool('skill')]);
+    const writeArtifact = vi.fn(async () => ({ reference: 'artifact://2' }));
+    const handler = captureAfterToolCall(
+      toolOutputBudgetExtension({
+        maxInlineBytes: 64 * 1024,
+        writeArtifact,
+        canReadViaPtc: ({ sessionId, turnId }) => hasPtcTurnChildRead(sessionId, turnId),
+      }),
+    );
+
+    const out = await handler(
+      {
+        toolCall: { id: 'tc-2', name: 'skill' },
+        args: {},
+        isError: false,
+        result: { content: [{ type: 'text', text: oversizedText }] },
+        context: { tools: [{ name: 'run_code' }, { name: 'skill' }] },
+      } as never,
+      undefined as never,
+      makeAssemblyCtx('ptc-budget-s2', 'turn-1') as never,
+    );
+
+    expect(out).toBeUndefined();
+    expect(writeArtifact).not.toHaveBeenCalled();
+  });
+
+  it('keeps PTC child calls skipped even when read is available', async () => {
+    const runCode = createPtcRunCodeTool([dummyTool('read')]);
+    registerPtcTurnChildRead('ptc-budget-s3', 'turn-1', [runCode]);
+    const writeArtifact = vi.fn(async () => ({ reference: 'artifact://3' }));
+    const handler = captureAfterToolCall(
+      toolOutputBudgetExtension({
+        maxInlineBytes: 64 * 1024,
+        writeArtifact,
+        canReadViaPtc: ({ sessionId, turnId }) => hasPtcTurnChildRead(sessionId, turnId),
+      }),
+    );
+
+    const out = await handler(
+      {
+        toolCall: { id: 'tc-child', name: 'skill' },
+        parentToolCallId: 'tc-parent',
+        args: {},
+        isError: false,
+        result: { content: [{ type: 'text', text: oversizedText }] },
+        context: { tools: [{ name: 'run_code' }] },
+      } as never,
+      undefined as never,
+      makeAssemblyCtx('ptc-budget-s3', 'turn-1') as never,
+    );
+
+    expect(out).toBeUndefined();
+    expect(writeArtifact).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale turnId registrations and turns without run_code', async () => {
+    const runCode = createPtcRunCodeTool([dummyTool('read')]);
+    registerPtcTurnChildRead('ptc-budget-s4', 'turn-1', [runCode]);
+    const writeArtifact = vi.fn(async () => ({ reference: 'artifact://4' }));
+    const handler = captureAfterToolCall(
+      toolOutputBudgetExtension({
+        maxInlineBytes: 64 * 1024,
+        writeArtifact,
+        canReadViaPtc: ({ sessionId, turnId }) => hasPtcTurnChildRead(sessionId, turnId),
+      }),
+    );
+
+    const staleTurnOut = await handler(
+      {
+        toolCall: { id: 'tc-4a', name: 'skill' },
+        args: {},
+        isError: false,
+        result: { content: [{ type: 'text', text: oversizedText }] },
+        context: { tools: [{ name: 'run_code' }, { name: 'skill' }] },
+      } as never,
+      undefined as never,
+      makeAssemblyCtx('ptc-budget-s4', 'turn-2') as never,
+    );
+    const noRunCodeOut = await handler(
+      {
+        toolCall: { id: 'tc-4b', name: 'skill' },
+        args: {},
+        isError: false,
+        result: { content: [{ type: 'text', text: oversizedText }] },
+        context: { tools: [{ name: 'skill' }] },
+      } as never,
+      undefined as never,
+      makeAssemblyCtx('ptc-budget-s4', 'turn-1') as never,
+    );
+
+    expect(staleTurnOut).toBeUndefined();
+    expect(noRunCodeOut).toBeUndefined();
+    expect(writeArtifact).not.toHaveBeenCalled();
+  });
+
+  it('keeps direct non-PTC receipts unchanged when read is top-level', async () => {
+    const writeArtifact = vi.fn(async () => ({ reference: 'artifact://5' }));
+    const handler = captureAfterToolCall(
+      toolOutputBudgetExtension({
+        maxInlineBytes: 64 * 1024,
+        writeArtifact,
+        canReadViaPtc: () => true,
+      }),
+    );
+
+    const out = (await handler(
+      {
+        toolCall: { id: 'tc-5', name: 'skill' },
+        args: {},
+        isError: false,
+        result: { content: [{ type: 'text', text: oversizedText }] },
+        context: { tools: [{ name: 'read' }, { name: 'skill' }] },
+      } as never,
+      undefined as never,
+      makeAssemblyCtx('ptc-budget-s5', 'turn-1') as never,
+    )) as { content: Array<{ text: string }> };
+
+    expect(writeArtifact).toHaveBeenCalledOnce();
+    expect(out.content[0]?.text).not.toContain('tools.read / tools.grep');
+  });
+
+  it('also enables webSearchContentBudgetExtension on PTC turns when read is a run_code child', async () => {
+    const runCode = createPtcRunCodeTool([dummyTool('read')]);
+    registerPtcTurnChildRead('ptc-budget-s6', 'turn-1', [runCode, dummyTool('web_search')]);
+    const writeArtifact = vi.fn(async () => ({ reference: 'artifact://search-1' }));
+    const handler = captureAfterToolCall(
+      webSearchContentBudgetExtension({
+        maxContentBytes: 128,
+        writeArtifact,
+        canReadViaPtc: ({ sessionId, turnId }) => hasPtcTurnChildRead(sessionId, turnId),
+      }),
+    );
+
+    const out = (await handler(
+      {
+        toolCall: { id: 'tc-6', name: 'web_search' },
+        args: { query: 'test' },
+        isError: false,
+        result: {
+          content: [
+            { type: 'text', text: JSON.stringify({ results: [{ title: 't', content: 'a'.repeat(500) }] }) },
+          ],
+        },
+        context: { tools: [{ name: 'run_code' }, { name: 'web_search' }] },
+      } as never,
+      undefined as never,
+      makeAssemblyCtx('ptc-budget-s6', 'turn-1') as never,
+    )) as { content: Array<{ text: string }> };
+
+    expect(writeArtifact).toHaveBeenCalledOnce();
+    const parsed = JSON.parse(out.content[0]!.text) as { results: Array<{ content_file?: string }> };
+    expect(parsed.results[0]?.content_file).toBe('artifact://search-1');
   });
 });

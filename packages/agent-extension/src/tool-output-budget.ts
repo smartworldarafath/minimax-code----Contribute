@@ -38,6 +38,11 @@ export interface ToolOutputBudgetExtensionOptions {
     error: unknown,
     input: ToolOutputArtifactInput,
   ) => void | Promise<void>;
+  /**
+   * Whether `read` is callable through `run_code` on this Turn when it is not
+   * listed in the top-level tool catalog (PTC Turns).
+   */
+  readonly canReadViaPtc?: (ctx: TurnAssemblyCtx) => boolean;
   readonly id?: string;
   readonly description?: string;
 }
@@ -59,7 +64,8 @@ export function toolOutputBudgetExtension(
   const sensitiveTools = new Set(options.sensitiveTools ?? []);
 
   const afterToolCall: AfterToolCallHandler = async (toolContext, _signal, turnCtx) => {
-    if (!canRecoverArtifact(toolContext)) return undefined;
+    const recoveryMode = artifactRecoveryMode(toolContext, turnCtx, options.canReadViaPtc);
+    if (!recoveryMode) return undefined;
 
     const textBlocks = toolContext.result.content.filter(
       (block): block is Extract<(typeof toolContext.result.content)[number], { type: 'text' }> =>
@@ -103,6 +109,7 @@ export function toolOutputBudgetExtension(
         toolName,
         args: toolContext.args,
         isError: toolContext.isError,
+        viaPtc: recoveryMode === 'ptc',
       });
       return {
         // Preserve only bounded, host-created citation hints after archiving.
@@ -162,18 +169,31 @@ function boundedSourceReferenceMarkers(
 type AfterToolCallContext = Parameters<AfterToolCallHandler>[0];
 
 /**
- * Whether this exact call may swap text for an artifact reference.
+ * Whether this exact call may swap text for an artifact reference, and how
+ * the model can read that artifact back.
  *
  * A run_code (PTC) child result goes to the program, not to the model context:
  * a reference would hand the script a pointer instead of its data (and its
  * structured data would be dropped as a rewritten result). Pi sets
  * parentToolCallId only on PTC child calls (pi-agent-core AfterToolCallContext);
  * run_code's own outer result is still eligible. A reference is also only safe
- * when this turn has `read` to open the artifact.
+ * when this turn has `read`, either directly or inside `run_code`.
  */
-function canRecoverArtifact(toolContext: AfterToolCallContext): boolean {
-  if (toolContext.parentToolCallId) return false;
-  return toolContext.context.tools?.some((tool) => tool.name === 'read') ?? false;
+type ArtifactRecoveryMode = 'direct' | 'ptc';
+
+function artifactRecoveryMode(
+  toolContext: AfterToolCallContext,
+  turnCtx: TurnAssemblyCtx,
+  canReadViaPtc?: (ctx: TurnAssemblyCtx) => boolean,
+): ArtifactRecoveryMode | undefined {
+  if (toolContext.parentToolCallId) return undefined;
+  const tools = toolContext.context.tools;
+  if (!tools) return undefined;
+  if (tools.some((tool) => tool.name === 'read')) return 'direct';
+  if (tools.some((tool) => tool.name === 'run_code') && canReadViaPtc?.(turnCtx) === true) {
+    return 'ptc';
+  }
+  return undefined;
 }
 
 function buildArtifactInput(
@@ -293,18 +313,22 @@ function buildExternalizedReceipt(input: {
   readonly toolName: string;
   readonly args: unknown;
   readonly isError: boolean;
+  readonly viaPtc: boolean;
 }): string {
   const toolName = truncateUtf8(normalizeReceiptText(input.toolName), 64) || 'tool';
   const source = readReceiptSource(input.toolName, input.args);
   const sourceLine = source ? `Source: ${truncateUtf8(source, 256)}\n` : '';
   const errorLine = input.isError ? 'Result: error\n' : '';
   const formatInstruction = artifactFormatInstruction(input.artifact);
+  const ptcLine = input.viaPtc
+    ? '\nOn this turn, call read and grep through run_code (tools.read / tools.grep).'
+    : '';
   return `[Tool output externalized
 Tool: ${toolName}
 ${sourceLine}${errorLine}Artifact: ${input.artifact.reference}${formatInstruction ? `\n${formatInstruction}` : ''}
 
 Recover the needed facts from this artifact now, before answering, inferring, or searching another source.
-Search this artifact first with bounded rg/grep when available, then read the relevant ranges with read(path, offset, limit).
+Search this artifact first with bounded rg/grep when available, then read the relevant ranges with read(path, offset, limit).${ptcLine}
 If artifact search is unavailable, use bounded read directly.
 Do not read or print the entire artifact in a single call.
 When complete content is required, continue with bounded reads until all of it has been read.
@@ -392,6 +416,11 @@ export interface WebSearchContentBudgetExtensionOptions {
   /** Persists one page's full `content`; `input.part` names the page (`result-01`, ...). */
   readonly writeArtifact: ToolOutputBudgetExtensionOptions['writeArtifact'];
   readonly onArtifactError?: ArtifactErrorObserver;
+  /**
+   * Whether `read` is callable through `run_code` on this Turn when it is not
+   * listed in the top-level tool catalog (PTC Turns).
+   */
+  readonly canReadViaPtc?: ToolOutputBudgetExtensionOptions['canReadViaPtc'];
 }
 
 interface SearchPayload {
@@ -418,7 +447,7 @@ export function webSearchContentBudgetExtension(
 
   const afterToolCall: AfterToolCallHandler = async (toolContext, _signal, turnCtx) => {
     if (toolContext.toolCall.name !== WEB_SEARCH_TOOL_NAME || toolContext.isError) return undefined;
-    if (!canRecoverArtifact(toolContext)) return undefined;
+    if (!artifactRecoveryMode(toolContext, turnCtx, options.canReadViaPtc)) return undefined;
 
     const content = toolContext.result.content;
     const found = findSearchPayload(content);

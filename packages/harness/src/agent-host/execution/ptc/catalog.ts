@@ -158,3 +158,36 @@ export function registerPtcTurnChildTodoWrite(
 export function hasPtcTurnChildTodoWrite(sessionId: string): boolean {
   return childTodoWriteBySession.get(sessionId) === true;
 }
+
+interface TurnChildReadState {
+  readonly turnId: string;
+  readonly hasRead: boolean;
+}
+
+/**
+ * Whether this Session's current Turn can call `read` inside `run_code`.
+ * Registered once per Turn alongside `registerPtcTurnChildTodoWrite` so
+ * output-budget extensions (which run outside Turn catalog assembly) can still
+ * externalize oversized top-level tool results on PTC Turns. Keyed by Session
+ * with `turnId` verification so state stays bounded to one entry per Session
+ * and never leaks across Turns.
+ */
+const childReadBySession = new Map<string, TurnChildReadState>();
+
+export function registerPtcTurnChildRead(
+  sessionId: string,
+  turnId: string,
+  tools: readonly RuntimeTool[] | undefined,
+): void {
+  const childTools = readPtcChildTools(tools);
+  childReadBySession.set(sessionId, {
+    turnId,
+    hasRead: childTools?.some((tool) => tool.def.name === 'read') === true,
+  });
+}
+
+/** False when no matching Turn has registered `read` as a `run_code` child tool. */
+export function hasPtcTurnChildRead(sessionId: string, turnId: string): boolean {
+  const state = childReadBySession.get(sessionId);
+  return state?.turnId === turnId && state.hasRead;
+}

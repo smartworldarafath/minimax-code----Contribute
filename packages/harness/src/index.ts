@@ -233,6 +233,7 @@ export { createBackgroundCadenceReminder } from './agent-host/runner/reminder/ba
 export { fitsReminderInFinalRequest } from './agent-host/runner/reminder/reminder-admission.js';
 export { createSessionIdentityReminderHook } from './agent-host/runner/reminder/session-identity-reminder.js';
 export { createTodoCadenceReminderHook } from './agent-host/runner/reminder/todo-cadence-reminder.js';
+export { hasPtcTurnChildRead } from './agent-host/execution/ptc/catalog.js';
 export {
   hasComputerUseHistory,
   isComputerUseInvocation,
