@@ -132,16 +132,19 @@ function isPathLikeWildcard(pattern: string): boolean {
 function matchesPathGlob(target: string, pattern: string): boolean {
   const globPattern = normalizeGlobPattern(pattern);
   if (globPattern.endsWith('/**/*')) {
-    return isPathAtOrBelow(target, globPattern.slice(0, -5));
+    return isPathAtOrBelow(target, normalizeGlobBase(globPattern.slice(0, -5)));
   }
   if (globPattern.endsWith('/**')) {
-    return isPathAtOrBelow(target, globPattern.slice(0, -3));
+    return isPathAtOrBelow(target, normalizeGlobBase(globPattern.slice(0, -3)));
   }
   if (globPattern.endsWith('/*') && !globPattern.endsWith('/**/*')) {
-    const base = resolvePathForCompare(globPattern.slice(0, -2));
+    const basePrefix = withTrailingSlash(
+      resolvePathForCompare(normalizeGlobBase(globPattern.slice(0, -2))),
+    );
     const resolvedTarget = resolvePathForCompare(target);
-    if (!resolvedTarget.startsWith(`${base}/`)) return false;
-    return !resolvedTarget.slice(base.length + 1).includes('/');
+    if (!resolvedTarget.startsWith(basePrefix)) return false;
+    const remainder = resolvedTarget.slice(basePrefix.length);
+    return remainder.length > 0 && !remainder.includes('/');
   }
   return false;
 }
@@ -169,10 +172,21 @@ function normalizeGlobPattern(value: string): string {
   return value.replaceAll('\\', '/').replace(/\/+$/, '') || '/';
 }
 
+function normalizeGlobBase(base: string): string {
+  if (base === '') return '/';
+  return process.platform === 'win32' && /^[A-Za-z]:$/.test(base) ? `${base}/` : base;
+}
+
+function withTrailingSlash(base: string): string {
+  return base.endsWith('/') ? base : `${base}/`;
+}
+
 function isPathAtOrBelow(target: string, base: string): boolean {
   const resolvedTarget = resolvePathForCompare(target);
   const resolvedBase = resolvePathForCompare(base);
-  return resolvedTarget === resolvedBase || resolvedTarget.startsWith(`${resolvedBase}/`);
+  return (
+    resolvedTarget === resolvedBase || resolvedTarget.startsWith(withTrailingSlash(resolvedBase))
+  );
 }
 
 function resolvePathForCompare(value: string): string {

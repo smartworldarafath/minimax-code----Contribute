@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isPathAllowed } from '../../../../src/tools/fs-permission.js';
+import { isPathAllowed, matchPathRule } from '../../../../src/tools/fs-permission.js';
 import type { PathCheckContext } from '../../../../src/types.js';
 
 const dataDir = '/Users/user/.minimax';
@@ -425,4 +425,39 @@ describe('runtime-handed paths under the private data directory', () => {
       'allow:internalWhitelist',
     );
   });
+});
+
+describe('matchPathRule root path globs', () => {
+  it('matches recursive root globs against paths outside cwd', () => {
+    expect(matchPathRule('/etc/passwd', '/**')).toBe(true);
+    expect(matchPathRule('/etc/hosts', '/**/*')).toBe(true);
+    expect(matchPathRule('/', '/**')).toBe(true);
+  });
+
+  it('matches single-level root globs only against direct children', () => {
+    expect(matchPathRule('/topfile', '/*')).toBe(true);
+    expect(matchPathRule('/dir/nested', '/*')).toBe(false);
+    expect(matchPathRule('/', '/*')).toBe(false);
+  });
+
+  it('preserves nested prefix boundaries for non-root globs', () => {
+    expect(matchPathRule('/etc/ssh/sshd_config', '/etc/ssh/**')).toBe(true);
+    expect(matchPathRule('/etc/ssh2/other', '/etc/ssh/**')).toBe(false);
+    expect(matchPathRule('/etc/ssh/sshd_config', '/etc/ssh/*')).toBe(true);
+    expect(matchPathRule('/etc/ssh', '/etc/ssh/*')).toBe(false);
+    expect(matchPathRule('/etc/ssh/sub/file', '/etc/ssh/*')).toBe(false);
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'matches Windows drive-root globs against the drive root instead of cwd',
+    () => {
+      expect(matchPathRule('C:/Windows/win.ini', 'C:/**')).toBe(true);
+      expect(matchPathRule('C:\\Windows\\System32\\a', 'C:/**/*')).toBe(true);
+      expect(matchPathRule('C:\\', 'C:/**')).toBe(true);
+      expect(matchPathRule('C:\\boot.ini', 'C:\\*')).toBe(true);
+      expect(matchPathRule('C:\\Windows\\win.ini', 'C:\\*')).toBe(false);
+      expect(matchPathRule('C:\\', 'C:\\*')).toBe(false);
+      expect(matchPathRule('C:/Windows/win.ini', 'D:/**')).toBe(false);
+    },
+  );
 });

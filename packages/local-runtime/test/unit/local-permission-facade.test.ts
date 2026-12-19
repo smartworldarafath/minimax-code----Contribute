@@ -49,6 +49,7 @@ import {
   type LocalPermissionFacadeDeps,
 } from '../../src/permissions/facade.js';
 import { LocalPermissionRuleStore } from '../../src/permissions/rules.js';
+import { selectMatchingRule } from '../../src/permissions/rule-match.js';
 import { LocalPluginHookPermissionStore } from '../../src/permissions/plugin-hook-permissions.js';
 import type { LocalRuntimeConfig } from '../../src/config/types.js';
 import { logger } from '../../src/common/logger.js';
@@ -3369,6 +3370,92 @@ describe('LocalPermissionFacade', () => {
         const after = await ruleStore.listRules({});
         const seeded = after.filter((r) => r.source === 'global' && r.ruleBehavior === 'allow');
         expect(seeded.length).toBe(0);
+      } finally {
+        cleanup(dataDir);
+      }
+    });
+  });
+
+  describe('root path glob matching', () => {
+    const pathRule = (toolName: string, pattern: string, ruleBehavior: 'allow' | 'deny' = 'deny') => ({
+      ruleBehavior,
+      ruleValue: { toolName, matcher: { kind: 'path' as const, pattern } },
+    });
+
+    it('matches recursive root globs against paths outside cwd', () => {
+      expect(selectMatchingRule([pathRule('write', '/**')], 'write', { path: '/etc/passwd' })).toBeDefined();
+      expect(selectMatchingRule([pathRule('read', '/**/*')], 'read', { path: '/etc/hosts' })).toBeDefined();
+      expect(selectMatchingRule([pathRule('write', '/**')], 'write', { path: '/' })).toBeDefined();
+    });
+
+    it('matches single-level root globs only against direct root children', () => {
+      const rule = [pathRule('read', '/*')];
+      expect(selectMatchingRule(rule, 'read', { path: '/topfile' })).toBeDefined();
+      expect(selectMatchingRule(rule, 'read', { path: '/dir/nested' })).toBeUndefined();
+      expect(selectMatchingRule(rule, 'read', { path: '/' })).toBeUndefined();
+    });
+
+    it('preserves nested prefix boundaries for non-root globs', () => {
+      expect(
+        selectMatchingRule([pathRule('read', '/etc/ssh/**')], 'read', { path: '/etc/ssh/sshd_config' }),
+      ).toBeDefined();
+      expect(
+        selectMatchingRule([pathRule('read', '/etc/ssh/**')], 'read', { path: '/etc/ssh2/other' }),
+      ).toBeUndefined();
+      expect(
+        selectMatchingRule([pathRule('read', '/etc/ssh/*')], 'read', { path: '/etc/ssh/sshd_config' }),
+      ).toBeDefined();
+      expect(
+        selectMatchingRule([pathRule('read', '/etc/ssh/*')], 'read', { path: '/etc/ssh' }),
+      ).toBeUndefined();
+      expect(
+        selectMatchingRule([pathRule('read', '/etc/ssh/*')], 'read', { path: '/etc/ssh/sub/file' }),
+      ).toBeUndefined();
+    });
+
+    it.skipIf(process.platform !== 'win32')(
+      'matches Windows drive-root globs against the drive root instead of cwd',
+      () => {
+        expect(
+          selectMatchingRule([pathRule('write', 'C:/**')], 'write', { path: 'C:/Windows/win.ini' }),
+        ).toBeDefined();
+        expect(
+          selectMatchingRule([pathRule('write', 'C:/**/*')], 'write', { path: 'C:\\Windows\\System32\\a' }),
+        ).toBeDefined();
+        expect(
+          selectMatchingRule([pathRule('write', 'C:/**')], 'write', { path: 'C:\\' }),
+        ).toBeDefined();
+        expect(
+          selectMatchingRule([pathRule('write', 'C:\\*')], 'write', { path: 'C:\\boot.ini' }),
+        ).toBeDefined();
+        expect(
+          selectMatchingRule([pathRule('write', 'C:\\*')], 'write', { path: 'C:\\Windows\\win.ini' }),
+        ).toBeUndefined();
+        expect(
+          selectMatchingRule([pathRule('write', 'C:\\*')], 'write', { path: 'C:\\' }),
+        ).toBeUndefined();
+        expect(
+          selectMatchingRule([pathRule('write', 'D:/**')], 'write', { path: 'C:/Windows/win.ini' }),
+        ).toBeUndefined();
+      },
+    );
+
+    it('enforces persisted deny write(/**) through LocalPermissionFacade', async () => {
+      const { facade, ruleStore, dataDir } = freshFacade({ permissionMode: 'default' });
+      try {
+        await ruleStore.applyUpdate({
+          type: 'addRules',
+          source: 'global',
+          destination: 'global',
+          behavior: 'deny',
+          rules: [{ toolName: 'write', matcher: { kind: 'path', pattern: '/**', actions: ['write'] } }],
+        });
+        const target =
+          process.platform === 'win32'
+            ? path.join(path.parse(process.cwd()).root, 'outside-cwd-probe.txt')
+            : '/etc/outside-cwd-probe.txt';
+        const decision = await facade.checkPermission({ toolName: 'write', input: { path: target } });
+        expect(decision.behavior).toBe('deny');
       } finally {
         cleanup(dataDir);
       }

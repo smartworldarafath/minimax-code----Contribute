@@ -1088,20 +1088,33 @@ function isInternalWhitelistedLocation(filePath: string, context: PathCheckConte
  * - Directory glob: `/path/**` (matches everything under /path)
  * - Single-level glob: `/path/*` (matches direct children of /path)
  */
+function normalizeGlobBase(base: string): string {
+  if (base === '') return '/';
+  return process.platform === 'win32' && /^[A-Za-z]:$/.test(base) ? `${base}/` : base;
+}
+
+function withTrailingSep(dir: string): string {
+  return dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
+}
+
 export function matchPathRule(filePath: string, ruleContent: string): boolean {
   const resolved = path.resolve(filePath);
+  const normalized = ruleContent.replaceAll('\\', '/').replace(/\/+$/, '') || '/';
 
-  // Directory glob: /path/**
-  if (ruleContent.endsWith('/**')) {
-    const dir = path.resolve(ruleContent.slice(0, -3));
-    return resolved.startsWith(dir + path.sep) || resolved === dir;
+  // Recursive directory glob: /path/** or /path/**/* (including / and drive roots)
+  if (normalized.endsWith('/**/*')) {
+    const dir = path.resolve(normalizeGlobBase(normalized.slice(0, -5)));
+    return resolved === dir || resolved.startsWith(withTrailingSep(dir));
+  }
+  if (normalized.endsWith('/**')) {
+    const dir = path.resolve(normalizeGlobBase(normalized.slice(0, -3)));
+    return resolved === dir || resolved.startsWith(withTrailingSep(dir));
   }
 
-  // Single-level glob: /path/*
-  if (ruleContent.endsWith('/*') && !ruleContent.endsWith('**')) {
-    const dir = path.resolve(ruleContent.slice(0, -2));
-    const parent = path.dirname(resolved);
-    return parent === dir;
+  // Single-level glob: /path/* (matches direct children, not /path itself)
+  if (normalized.endsWith('/*')) {
+    const dir = path.resolve(normalizeGlobBase(normalized.slice(0, -2)));
+    return resolved !== dir && path.dirname(resolved) === dir;
   }
 
   return resolved === path.resolve(ruleContent);

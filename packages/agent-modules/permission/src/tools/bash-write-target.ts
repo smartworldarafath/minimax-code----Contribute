@@ -25,7 +25,7 @@
 import path from 'node:path';
 import type { BashCheckContext } from './bash-context.js';
 import { shellTokenize } from './shell-tokenize.js';
-import { pathInAnyWorkingRoot } from './fs-permission.js';
+import { matchPathRule, pathInAnyWorkingRoot } from './fs-permission.js';
 
 // ---------------------------------------------------------------------------
 // Write-authorized path classification
@@ -184,16 +184,7 @@ function matchWriteAllowRulePath(
   homeDir: string | undefined,
 ): boolean {
   const pattern = expandHomeIfKnown(ruleContent, homeDir);
-  const resolved = path.resolve(target);
-  if (pattern.endsWith('/**')) {
-    const dir = path.resolve(pattern.slice(0, -3));
-    return resolved === dir || resolved.startsWith(dir + path.sep);
-  }
-  if (pattern.endsWith('/*') && !pattern.endsWith('**')) {
-    const dir = path.resolve(pattern.slice(0, -2));
-    return path.dirname(resolved) === dir;
-  }
-  return resolved === path.resolve(pattern);
+  return matchPathRule(target, pattern);
 }
 
 // Back-compat alias for the IO-redirect classifier callers in this file.
